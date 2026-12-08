@@ -1,7 +1,5 @@
 import { test } from "tap";
-// biome-ignore lint/suspicious/noTsIgnore: is a Test file
-// @ts-ignore
-import "../helpers/localtest";
+import "../helpers/localtest.ts";
 import { setTimeout } from "node:timers/promises";
 import { type Message, SQSClient } from "@aws-sdk/client-sqs";
 import {
@@ -10,15 +8,466 @@ import {
 } from "@fgiova/mini-sqs-client";
 import Fastify, { type FastifyInstance } from "fastify";
 import fp from "fastify-plugin";
-// biome-ignore lint/suspicious/noTsIgnore: is a Test file
-// @ts-ignore
-import sqsPlugin from "../../src";
-// biome-ignore lint/suspicious/noTsIgnore: is a Test file
-// @ts-ignore
-import { getSqsAttributes, sendSQS, sqsPurge } from "../helpers/sqsMessage";
+import sqsPlugin from "../../src/index.ts";
+import { type BackendContext, backends } from "../helpers/backends.ts";
+import { sendSQS, sqsPurge } from "../helpers/sqsMessage.ts";
 
 const queueArn = "arn:aws:sqs:eu-central-1:000000000000:test-queue";
 const queueUrl = `${process.env.LOCALSTACK_ENDPOINT}/000000000000/test-queue`;
+
+type Ctx = { app: FastifyInstance } & BackendContext;
+
+for (const backend of backends) {
+	test(`${backend.name} backend`, async (t) => {
+		t.beforeEach(async (t) => {
+			t.context = {
+				app: Fastify({ logger: false }),
+				...backend.create(queueArn),
+			};
+		});
+
+		t.afterEach(async (t) => {
+			const { app, cleanup } = t.context as Ctx;
+			try {
+				await app.close();
+			} catch (e) {
+				console.error(e);
+			}
+			await cleanup();
+		});
+
+		await t.test("plugin definition", async (t) => {
+			const { app, sqs } = t.context as Ctx;
+			app.register(sqsPlugin, [
+				{
+					arn: queueArn,
+					sqs,
+					waitTimeSeconds: 1,
+					handlerFunction: async (
+						_message: Message,
+						_fastify: FastifyInstance,
+					) => {
+						return true;
+					},
+				},
+			]);
+			app.register(
+				fp(async () => {}, {
+					dependencies: ["fastify-sqs-consumer"],
+				}),
+			);
+			await t.resolves(app.ready() as unknown as Promise<FastifyInstance>);
+			t.ok(app.sqsConsumers);
+			t.equal(Object.keys(app.sqsConsumers).length, 1);
+		});
+
+		await t.test("plugin process success message", async (t) => {
+			const { app, sqs, send } = t.context as Ctx;
+			const message = new Promise((resolve, _reject) => {
+				app.register(sqsPlugin, [
+					{
+						arn: queueArn,
+						sqs,
+						waitTimeSeconds: 1,
+						timeout: 10_000,
+						handlerFunction: async (
+							message: Message,
+							_fastify: FastifyInstance,
+						) => {
+							resolve(message.Body);
+						},
+					},
+				]);
+			});
+			await app.ready();
+			await setTimeout(1000);
+			await send({
+				message: "test",
+			});
+
+			await t.resolveMatch(
+				message,
+				JSON.stringify({
+					message: "test",
+				}),
+			);
+		});
+
+		await t.test("plugin process up to 10 messages", async (t) => {
+			const { app, sqs, send, visibleMessages } = t.context as Ctx;
+			app.register(sqsPlugin, [
+				{
+					arn: queueArn,
+					sqs,
+					waitTimeSeconds: 1,
+					timeout: 10_000,
+					batchSize: 10,
+					handlerFunction: async (
+						message: Message,
+						_fastify: FastifyInstance,
+					) => {
+						return message.Body;
+					},
+				},
+			]);
+			await app.ready();
+			await setTimeout(1000);
+			await Promise.all(
+				Array(10)
+					.fill(0)
+					.map((message) => send({ message })),
+			);
+			await setTimeout(500);
+			t.equal(await visibleMessages(), 0);
+		});
+
+		await t.test("plugin process fail message", async (t) => {
+			const { app, sqs, send } = t.context as Ctx;
+			const messagePromise = new Promise((resolve, _reject) => {
+				app.register(sqsPlugin, [
+					{
+						arn: queueArn,
+						sqs,
+						timeout: 1_000,
+						waitTimeSeconds: 1,
+						backoff: 30,
+						handlerFunction: async (
+							_message: Message,
+							_fastify: FastifyInstance,
+						) => {
+							return Promise.reject("error");
+						},
+						events: {
+							onError: () => {
+								resolve("handled-error");
+							},
+						},
+					},
+				]);
+			});
+			await app.ready();
+			await setTimeout(1000);
+			await send({
+				message: "test-error",
+			});
+
+			await t.resolves(messagePromise);
+		});
+
+		await t.test("plugin fail message with backoff function", async (t) => {
+			const { app, sqs, send } = t.context as Ctx;
+			const attemptPromise = new Promise<[number, MiniMessage]>((resolve) => {
+				app.register(sqsPlugin, [
+					{
+						arn: queueArn,
+						sqs,
+						timeout: 1_000,
+						waitTimeSeconds: 1,
+						backoff: (attempt, message) => {
+							resolve([attempt, message]);
+							return 30;
+						},
+						handlerFunction: async () => Promise.reject("error"),
+					},
+				]);
+			});
+			await app.ready();
+			await send({ message: "test-backoff-fn" });
+
+			const [attempt, message] = await attemptPromise;
+			t.equal(attempt, 1);
+			t.same(JSON.parse(message.Body as string), {
+				message: "test-backoff-fn",
+			});
+		});
+
+		await t.test(
+			"plugin maxRetries fires onMaxReceiveCountExceeded",
+			async (t) => {
+				const { app, sqs, send } = t.context as Ctx;
+				const exceeded = new Promise<number>((resolve) => {
+					app.register(sqsPlugin, [
+						{
+							arn: queueArn,
+							sqs,
+							timeout: 1_000,
+							waitTimeSeconds: 1,
+							maxRetries: () => 1,
+							events: {
+								onMaxReceiveCountExceeded: async (_message, count) => {
+									resolve(count);
+									return true;
+								},
+							},
+							handlerFunction: async () => Promise.reject("error"),
+						},
+					]);
+				});
+				await app.ready();
+				await send({ message: "test-max-retries" });
+
+				t.equal(await exceeded, 1);
+			},
+		);
+
+		await t.test("plugin backoff number sets errorDelaySeconds", async (t) => {
+			const { app, sqs } = t.context as Ctx;
+			app.register(sqsPlugin, [
+				{
+					name: "backoff-number",
+					arn: queueArn,
+					sqs,
+					waitTimeSeconds: 1,
+					backoff: 5,
+					handlerFunction: async () => true,
+				},
+			]);
+			await app.ready();
+			const { consumerOptions } = app.sqsConsumers["backoff-number"]
+				.consumer as unknown as {
+				consumerOptions: {
+					errorDelaySeconds: number;
+					errorDelayBackoff?: unknown;
+				};
+			};
+			t.equal(consumerOptions.errorDelaySeconds, 5);
+			t.equal(consumerOptions.errorDelayBackoff, undefined);
+		});
+
+		await t.test("plugin shutdown with messages", async (t) => {
+			const { app, sqs, send, visibleMessages } = t.context as Ctx;
+			app.register(sqsPlugin, [
+				{
+					arn: queueArn,
+					sqs,
+					timeout: 5_000,
+					waitTimeSeconds: 1,
+					handlerFunction: async (
+						_message: Message,
+						_fastify: FastifyInstance,
+					) => {
+						await setTimeout(3_000);
+						return;
+					},
+				},
+			]);
+			await app.ready();
+			await send({
+				message: "test-timeout",
+			});
+			await setTimeout(1000);
+			await app.close();
+			t.equal(await visibleMessages(), 0);
+		});
+
+		await t.test(
+			"plugin message timeout not handled",
+			{ only: true },
+			async (t) => {
+				const { app, sqs, send } = t.context as Ctx;
+				const messagePromise = new Promise((resolve, _reject) => {
+					app.register(sqsPlugin, [
+						{
+							arn: queueArn,
+							sqs,
+							timeout: 1_000,
+							waitTimeSeconds: 1,
+							attributeNames: ["All"],
+							handlerFunction: async (
+								message: Message,
+								_fastify: FastifyInstance,
+							) => {
+								if (Number(message.Attributes?.ApproximateReceiveCount) > 1) {
+									resolve(message);
+								}
+								await setTimeout(2000, "KO");
+							},
+						},
+					]);
+				});
+				await app.ready();
+				await send({
+					message: "timeout-error",
+				});
+				await t.resolves(messagePromise);
+			},
+		);
+
+		await t.test("plugin message handled timeout", async (t) => {
+			const { app, sqs, send, visibleMessages, purge } = t.context as Ctx;
+			const messagePromise = new Promise((resolve, _reject) => {
+				app.register(sqsPlugin, [
+					{
+						arn: queueArn,
+						sqs,
+						timeout: 1_000,
+						waitTimeSeconds: 10,
+						handlerFunction: async (
+							_message: Message,
+							_fastify: FastifyInstance,
+						) => {
+							await setTimeout(2_000, "KO");
+						},
+						events: {
+							onHandlerTimeout: async (message: MiniMessage) => {
+								resolve(message);
+								await purge();
+							},
+						},
+					},
+				]);
+			});
+			await app.ready();
+			await send({
+				message: "timeout-error-handled",
+			});
+
+			await t.resolves(messagePromise);
+			await app.close();
+			await setTimeout(2000);
+			t.equal(await visibleMessages(), 0);
+		});
+
+		await t.test(
+			"plugin process success message handle processing event",
+			async (t) => {
+				const { app, sqs, send } = t.context as Ctx;
+
+				const messagePromise = new Promise((resolve, _reject) => {
+					app.register(sqsPlugin, [
+						{
+							arn: queueArn,
+							sqs,
+							waitTimeSeconds: 1,
+							handlerFunction: async (
+								_message: Message,
+								_fastify: FastifyInstance,
+							) => {
+								await setTimeout(300, "OK");
+							},
+							events: {
+								onHandlerSuccess: (message: MiniMessage) => {
+									resolve(message.Body);
+								},
+							},
+						},
+					]);
+				});
+				await app.ready();
+				await send({
+					message: "test-messageProcessed",
+				});
+				await t.resolveMatch(
+					messagePromise,
+					JSON.stringify({
+						message: "test-messageProcessed",
+					}),
+				);
+			},
+		);
+
+		await t.test(
+			"plugin process success message handle receiving event",
+			async (t) => {
+				const { app, sqs, send } = t.context as Ctx;
+				const messagePromise = new Promise((resolve, _reject) => {
+					app.register(sqsPlugin, [
+						{
+							arn: queueArn,
+							sqs,
+							waitTimeSeconds: 1,
+							handlerFunction: async (
+								message: Message,
+								_fastify: FastifyInstance,
+							) => {
+								return message.Body;
+							},
+							events: {
+								onMessage: (message: MiniMessage) => {
+									resolve(message.Body);
+								},
+							},
+						},
+					]);
+				});
+				await app.ready();
+				await send({
+					message: "test",
+				});
+				await t.resolveMatch(
+					messagePromise,
+					JSON.stringify({
+						message: "test",
+					}),
+				);
+			},
+		);
+
+		await t.test(
+			"plugin process success message handle response sqs event",
+			async (t) => {
+				const { app, sqs, send } = t.context as Ctx;
+				const messagePromise = new Promise((resolve, _reject) => {
+					app.register(sqsPlugin, [
+						{
+							arn: queueArn,
+							sqs,
+							waitTimeSeconds: 1,
+							handlerFunction: async (
+								message: Message,
+								_fastify: FastifyInstance,
+							) => {
+								return message.Body;
+							},
+							events: {
+								onSuccess: () => {
+									resolve("processed");
+								},
+							},
+						},
+					]);
+				});
+				await app.ready();
+				await send({
+					message: "test",
+				});
+				await t.resolves(messagePromise);
+			},
+		);
+
+		await t.test(
+			"addSQSConsumer after ready starts immediately and processes messages",
+			async (t) => {
+				const { app, sqs, send } = t.context as Ctx;
+				app.register(sqsPlugin, []);
+				await app.ready();
+
+				let resolveMessage: (body: unknown) => void = () => {};
+				const message = new Promise((resolve) => {
+					resolveMessage = resolve;
+				});
+				const consumerName = app.addSQSConsumer({
+					arn: queueArn,
+					sqs,
+					waitTimeSeconds: 1,
+					timeout: 10_000,
+					handlerFunction: async (message: MiniMessage) => {
+						resolveMessage(message.Body);
+					},
+				}) as string;
+
+				t.match(consumerName, /^[0-9a-f-]{36}$/);
+				t.ok(app.sqsConsumers[consumerName].consumer.isRunning);
+
+				await send({ message: "test-added-after-ready" });
+				await t.resolveMatch(
+					message,
+					JSON.stringify({ message: "test-added-after-ready" }),
+				);
+			},
+		);
+	});
+}
 
 test("sqs", async (t) => {
 	const sqsClient = new SQSClient({
@@ -30,10 +479,6 @@ test("sqs", async (t) => {
 		process.env.LOCALSTACK_ENDPOINT,
 		undefined,
 	);
-
-	t.teardown(async () => {
-		process.exit(0);
-	});
 
 	t.beforeEach(async (t) => {
 		await sqsPurge(queueUrl);
@@ -52,451 +497,6 @@ test("sqs", async (t) => {
 			console.error(e);
 		}
 	});
-
-	await t.test("plugin definition", async (t) => {
-		const { app } = t.context as { app: FastifyInstance };
-		app.register(sqsPlugin, [
-			{
-				arn: queueArn,
-				sqs: client,
-				waitTimeSeconds: 1,
-				handlerFunction: async (
-					_message: Message,
-					_fastify: FastifyInstance,
-				) => {
-					return true;
-				},
-			},
-		]);
-		app.register(
-			fp(async () => {}, {
-				dependencies: ["fastify-sqs-consumer"],
-			}),
-		);
-		await t.resolves(app.ready() as unknown as Promise<FastifyInstance>);
-		t.ok(app.sqsConsumers);
-		t.equal(Object.keys(app.sqsConsumers).length, 1);
-	});
-
-	await t.test("plugin process success message", async (t) => {
-		const { app } = t.context as { app: FastifyInstance };
-		const message = new Promise((resolve, _reject) => {
-			app.register(sqsPlugin, [
-				{
-					arn: queueArn,
-					sqs: client,
-					waitTimeSeconds: 1,
-					timeout: 10_000,
-					handlerFunction: async (
-						message: Message,
-						_fastify: FastifyInstance,
-					) => {
-						resolve(message.Body);
-					},
-				},
-			]);
-		});
-		await app.ready();
-		await setTimeout(1000);
-		await sendSQS(
-			queueUrl,
-			{
-				message: "test",
-			},
-			sqsClient,
-		);
-
-		await t.resolveMatch(
-			message,
-			JSON.stringify({
-				message: "test",
-			}),
-		);
-	});
-
-	await t.test("plugin process up to 10 messages", async (t) => {
-		const { app } = t.context as { app: FastifyInstance };
-		app.register(sqsPlugin, [
-			{
-				arn: queueArn,
-				sqs: client,
-				waitTimeSeconds: 1,
-				timeout: 10_000,
-				batchSize: 10,
-				handlerFunction: async (
-					message: Message,
-					_fastify: FastifyInstance,
-				) => {
-					return message.Body;
-				},
-			},
-		]);
-		await app.ready();
-		await setTimeout(1000);
-		await Promise.all(
-			Array(10)
-				.fill(0)
-				.map(async (message) => {
-					return sendSQS(
-						queueUrl,
-						{
-							message,
-						},
-						sqsClient,
-					);
-				}, 10),
-		);
-		await setTimeout(500);
-		const attributes = await getSqsAttributes(queueUrl, [
-			"ApproximateNumberOfMessages",
-		]);
-		t.equal(attributes.Attributes?.ApproximateNumberOfMessages, "0");
-	});
-
-	await t.test("plugin process fail message", async (t) => {
-		const { app } = t.context as { app: FastifyInstance };
-		const messagePromise = new Promise((resolve, _reject) => {
-			app.register(sqsPlugin, [
-				{
-					arn: queueArn,
-					sqs: client,
-					timeout: 1_000,
-					waitTimeSeconds: 1,
-					handlerFunction: async (
-						_message: Message,
-						_fastify: FastifyInstance,
-					) => {
-						return Promise.reject("error");
-					},
-					events: {
-						onError: () => {
-							resolve("handled-error");
-						},
-					},
-				},
-			]);
-		});
-		await app.ready();
-		await setTimeout(1000);
-		await sendSQS(
-			queueUrl,
-			{
-				message: "test-error",
-			},
-			sqsClient,
-		);
-
-		await t.resolves(messagePromise);
-	});
-
-	await t.test("plugin fail message with backoff function", async (t) => {
-		const { app } = t.context as { app: FastifyInstance };
-		const attemptPromise = new Promise<[number, MiniMessage]>((resolve) => {
-			app.register(sqsPlugin, [
-				{
-					arn: queueArn,
-					sqs: client,
-					timeout: 1_000,
-					waitTimeSeconds: 1,
-					backoff: (attempt, message) => {
-						resolve([attempt, message]);
-						return 30;
-					},
-					handlerFunction: async () => Promise.reject("error"),
-				},
-			]);
-		});
-		await app.ready();
-		await sendSQS(queueUrl, { message: "test-backoff-fn" }, sqsClient);
-
-		const [attempt, message] = await attemptPromise;
-		t.equal(attempt, 1);
-		t.same(JSON.parse(message.Body as string), { message: "test-backoff-fn" });
-	});
-
-	await t.test(
-		"plugin maxRetries fires onMaxReceiveCountExceeded",
-		async (t) => {
-			const { app } = t.context as { app: FastifyInstance };
-			const exceeded = new Promise<number>((resolve) => {
-				app.register(sqsPlugin, [
-					{
-						arn: queueArn,
-						sqs: client,
-						timeout: 1_000,
-						waitTimeSeconds: 1,
-						maxRetries: () => 1,
-						events: {
-							onMaxReceiveCountExceeded: async (_message, count) => {
-								resolve(count);
-								return true;
-							},
-						},
-						handlerFunction: async () => Promise.reject("error"),
-					},
-				]);
-			});
-			await app.ready();
-			await sendSQS(queueUrl, { message: "test-max-retries" }, sqsClient);
-
-			t.equal(await exceeded, 1);
-		},
-	);
-
-	await t.test("plugin backoff number sets errorDelaySeconds", async (t) => {
-		const { app } = t.context as { app: FastifyInstance };
-		app.register(sqsPlugin, [
-			{
-				name: "backoff-number",
-				arn: queueArn,
-				sqs: client,
-				waitTimeSeconds: 1,
-				backoff: 5,
-				handlerFunction: async () => true,
-			},
-		]);
-		await app.ready();
-		const { consumerOptions } = app.sqsConsumers["backoff-number"]
-			.consumer as unknown as {
-			consumerOptions: {
-				errorDelaySeconds: number;
-				errorDelayBackoff?: unknown;
-			};
-		};
-		t.equal(consumerOptions.errorDelaySeconds, 5);
-		t.equal(consumerOptions.errorDelayBackoff, undefined);
-	});
-
-	await t.test("plugin shutdown with messages", async (t) => {
-		const { app } = t.context as { app: FastifyInstance };
-		app.register(sqsPlugin, [
-			{
-				arn: queueArn,
-				sqs: client,
-				timeout: 5_000,
-				waitTimeSeconds: 1,
-				handlerFunction: async (
-					_message: Message,
-					_fastify: FastifyInstance,
-				) => {
-					await setTimeout(3_000);
-					return;
-				},
-			},
-		]);
-		await app.ready();
-		await sendSQS(
-			queueUrl,
-			{
-				message: "test-timeout",
-			},
-			sqsClient,
-		);
-		await setTimeout(1000);
-		await app.close();
-		const attributes = await getSqsAttributes(queueUrl, [
-			"ApproximateNumberOfMessages",
-		]);
-		t.equal(attributes.Attributes?.ApproximateNumberOfMessages, "0");
-	});
-
-	await t.test(
-		"plugin message timeout not handled",
-		{ only: true },
-		async (t) => {
-			const { app } = t.context as { app: FastifyInstance };
-			const messagePromise = new Promise((resolve, _reject) => {
-				app.register(sqsPlugin, [
-					{
-						arn: queueArn,
-						sqs: client,
-						timeout: 1_000,
-						waitTimeSeconds: 1,
-						attributeNames: ["All"],
-						handlerFunction: async (
-							message: Message,
-							_fastify: FastifyInstance,
-						) => {
-							if (Number(message.Attributes?.ApproximateReceiveCount) > 1) {
-								resolve(message);
-							}
-							await setTimeout(2000, "KO");
-						},
-					},
-				]);
-			});
-			await app.ready();
-			await sendSQS(
-				queueUrl,
-				{
-					message: "timeout-error",
-				},
-				sqsClient,
-			);
-			await t.resolves(messagePromise);
-		},
-	);
-
-	await t.test("plugin message handled timeout", async (t) => {
-		const { app } = t.context as { app: FastifyInstance };
-		const messagePromise = new Promise((resolve, _reject) => {
-			app.register(sqsPlugin, [
-				{
-					arn: queueArn,
-					sqs: client,
-					timeout: 1_000,
-					waitTimeSeconds: 10,
-					handlerFunction: async (
-						_message: Message,
-						_fastify: FastifyInstance,
-					) => {
-						await setTimeout(2_000, "KO");
-					},
-					events: {
-						onHandlerTimeout: async (message: MiniMessage) => {
-							resolve(message);
-							await sqsPurge(queueUrl);
-						},
-					},
-				},
-			]);
-		});
-		await app.ready();
-		await sendSQS(
-			queueUrl,
-			{
-				message: "timeout-error-handled",
-			},
-			sqsClient,
-		);
-
-		await t.resolves(messagePromise);
-		await app.close();
-		await setTimeout(2000);
-		const attributes = await getSqsAttributes(queueUrl, [
-			"ApproximateNumberOfMessages",
-		]);
-		t.equal(attributes.Attributes?.ApproximateNumberOfMessages, "0");
-	});
-
-	await t.test(
-		"plugin process success message handle processing event",
-		async (t) => {
-			const { app } = t.context as { app: FastifyInstance };
-
-			const messagePromise = new Promise((resolve, _reject) => {
-				app.register(sqsPlugin, [
-					{
-						arn: queueArn,
-						sqs: client,
-						waitTimeSeconds: 1,
-						handlerFunction: async (
-							_message: Message,
-							_fastify: FastifyInstance,
-						) => {
-							await setTimeout(300, "OK");
-						},
-						events: {
-							onHandlerSuccess: (message: MiniMessage) => {
-								resolve(message.Body);
-							},
-						},
-					},
-				]);
-			});
-			await app.ready();
-			await sendSQS(
-				queueUrl,
-				{
-					message: "test-messageProcessed",
-				},
-				sqsClient,
-			);
-			await t.resolveMatch(
-				messagePromise,
-				JSON.stringify({
-					message: "test-messageProcessed",
-				}),
-			);
-		},
-	);
-
-	await t.test(
-		"plugin process success message handle receiving event",
-		async (t) => {
-			const { app } = t.context as { app: FastifyInstance };
-			const messagePromise = new Promise((resolve, _reject) => {
-				app.register(sqsPlugin, [
-					{
-						arn: queueArn,
-						sqs: client,
-						waitTimeSeconds: 1,
-						handlerFunction: async (
-							message: Message,
-							_fastify: FastifyInstance,
-						) => {
-							return message.Body;
-						},
-						events: {
-							onMessage: (message: MiniMessage) => {
-								resolve(message.Body);
-							},
-						},
-					},
-				]);
-			});
-			await app.ready();
-			await sendSQS(
-				queueUrl,
-				{
-					message: "test",
-				},
-				sqsClient,
-			);
-			await t.resolveMatch(
-				messagePromise,
-				JSON.stringify({
-					message: "test",
-				}),
-			);
-		},
-	);
-
-	await t.test(
-		"plugin process success message handle response sqs event",
-		async (t) => {
-			const { app } = t.context as { app: FastifyInstance };
-			const messagePromise = new Promise((resolve, _reject) => {
-				app.register(sqsPlugin, [
-					{
-						arn: queueArn,
-						sqs: client,
-						waitTimeSeconds: 1,
-						handlerFunction: async (
-							message: Message,
-							_fastify: FastifyInstance,
-						) => {
-							return message.Body;
-						},
-						events: {
-							onSuccess: () => {
-								resolve("processed");
-							},
-						},
-					},
-				]);
-			});
-			await app.ready();
-			await sendSQS(
-				queueUrl,
-				{
-					message: "test",
-				},
-				sqsClient,
-			);
-			await t.resolves(messagePromise);
-		},
-	);
 
 	await t.test(
 		"plugin process success message with sqs options object",
@@ -786,38 +786,6 @@ test("sqs", async (t) => {
 		t.equal(consumerName, "added-before-ready");
 		t.ok(app.sqsConsumers["added-before-ready"].consumer.isRunning);
 	});
-
-	await t.test(
-		"addSQSConsumer after ready starts immediately and processes messages",
-		async (t) => {
-			const { app } = t.context as { app: FastifyInstance };
-			app.register(sqsPlugin, []);
-			await app.ready();
-
-			let resolveMessage: (body: unknown) => void = () => {};
-			const message = new Promise((resolve) => {
-				resolveMessage = resolve;
-			});
-			const consumerName = app.addSQSConsumer({
-				arn: queueArn,
-				sqs: client,
-				waitTimeSeconds: 1,
-				timeout: 10_000,
-				handlerFunction: async (message: MiniMessage) => {
-					resolveMessage(message.Body);
-				},
-			}) as string;
-
-			t.match(consumerName, /^[0-9a-f-]{36}$/);
-			t.ok(app.sqsConsumers[consumerName].consumer.isRunning);
-
-			await sendSQS(queueUrl, { message: "test-added-after-ready" }, sqsClient);
-			await t.resolveMatch(
-				message,
-				JSON.stringify({ message: "test-added-after-ready" }),
-			);
-		},
-	);
 
 	await t.test("addSQSConsumer duplicate name returns null", async (t) => {
 		const { app } = t.context as { app: FastifyInstance };

@@ -76,13 +76,13 @@ Options are an array of objects with the following properties (one for each queu
 | backoff               | number \| (attempt: number, message: Message) => number | Delay (in seconds, 0-43200) before a failed message becomes visible again. A number sets a fixed delay; a function receives the attempt number (`ApproximateReceiveCount`, requested automatically) and the message, and returns the delay. Default: 0 (immediate retry).                                                                |
 | maxRetries            | number \| (attempt: number, message: Message) => number | Maximum receive count before giving up on a failed message. When `ApproximateReceiveCount` (requested automatically) reaches this value, the `onMaxReceiveCountExceeded` event is fired and the message is deleted unless the event returns `false` (also when no event is registered). A function receives the attempt number and the message, and returns the limit. Default: unlimited. |
 | events                | object                              | Events functions for the consumer (detail in next table).                                                                                                                                                                                                                                                             |
-| sqs                   | MiniSQSClient \| SQSOptions          | Either an initialized [@fgiova/mini-sqs-client](https://www.npmjs.com/package/@fgiova/mini-sqs-client) instance (useful for testing sessions) or an options object used to build the client (see below).                                                                                                              |
+| sqs                   | SQSClientLike \| SQSOptions          | Either an SQS client implementing `SQSClientLike` from [@fgiova/mini-sqs-client](https://www.npmjs.com/package/@fgiova/mini-sqs-client) (a `MiniSQSClient`, or a `FakeSQSClient` in tests: see [Testing](#testing)) or an options object used to build the client (see below). The plugin never destroys a client you pass in.                |
 
 \* required
 
 ### sqs options object
 
-Instead of passing a pre-built `MiniSQSClient`, you can pass an options object so the plugin builds the client for you:
+Instead of passing a pre-built client, you can pass an options object so the plugin builds the client for you:
 
 | Option        | Type                            | Description                                                                                  |
 |---------------|---------------------------------|----------------------------------------------------------------------------------------------|
@@ -162,6 +162,47 @@ Otherwise, the message is deleted from the queue.
 | onSuccess        | (message: Message) => Promise<Message>                                | Called when the consumer handler execution finishes successfully    |
 | onError          | ( hook: HookName, message: Message, error: Error) => Promise<Boolean> | Called when the consumer handler execution throws an uncaught error |
 | onSQSError       | (error: Error, message?: Message) => Promise<void>                    | Called when the consumer receives an error from the SQS service     |
+
+## Testing
+
+Pass a `FakeSQSClient` from `@fgiova/mini-sqs-client/testing` as `sqs` to test your handlers in memory, without AWS or LocalStack:
+
+```typescript
+import Fastify from "fastify";
+import { FakeSQSClient } from "@fgiova/mini-sqs-client/testing";
+import sqsConsumer from "@fgiova/fastify-sqs-consumer";
+
+const queueArn = "arn:aws:sqs:eu-central-1:000000000000:MyQueue";
+const sqs = new FakeSQSClient();
+
+const app = Fastify();
+app.register(sqsConsumer, [
+    {
+        arn: queueArn,
+        sqs,
+        waitTimeSeconds: 1,
+        handlerFunction: async (message, fastify) => {
+            // your logic
+        }
+    }
+]);
+await app.ready();
+
+await sqs.sendMessage(queueArn, { MessageBody: JSON.stringify({ hello: "world" }) });
+await sqs.waitUntilDrained(queueArn); // resolves once every message is deleted
+sqs.assertDeleted(queueArn, 1);
+
+await app.close();
+await sqs.destroy(); // the plugin does not destroy clients you pass in
+```
+
+The fake also exposes `sent(arn)`, `messages(arn)` (messages still in the queue, visible and in flight), `assertSent`, `assertSentTimes`, `assertNothingSent` and `failNext(method, error)` to simulate an SQS error on the next call. See the [mini-sqs-client docs](https://www.npmjs.com/package/@fgiova/mini-sqs-client) for the full API.
+
+Notes:
+- `app.close()` waits for the current long poll, so keep `waitTimeSeconds` low in tests.
+- A failed message is released with the `backoff` delay, 0 by default. The fake redelivers it at once without any I/O, so a handler that keeps failing blocks the event loop. Set `backoff` (e.g. `backoff: 30`) or `maxRetries` in tests where the handler fails.
+
+The plugin's own test suite runs every message-flow test against both the `FakeSQSClient` and LocalStack (see `test/helpers/backends.ts`).
 
 ## License
 Licensed under [MIT](./LICENSE).

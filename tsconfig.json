@@ -1,14 +1,16 @@
 {
-	"extends": "@tsconfig/node20/tsconfig.json",
-	"ts-node": {
-		"transpileOnly": true
-	},
+	"extends": "@tsconfig/node22/tsconfig.json",
 	"compilerOptions": {
 		"outDir": "dist",
 		"rootDir": "src",
-		"typeRoots": ["./node_modules/@types"],
-		"declaration": true
+		"declaration": true,
+		"module": "esnext",
+		"moduleResolution": "bundler",
+		"allowImportingTsExtensions": true,
+		"rewriteRelativeImportExtensions": true,
+		"erasableSyntaxOnly": true,
+		"verbatimModuleSyntax": true
 	},
-	"exclude": ["node_modules", "dist"],
-	"include": ["src/**/*"]
+	"include": ["src/**/*"],
+	"exclude": ["node_modules", "dist"]
 }

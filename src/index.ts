@@ -1,8 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import { type Message, MiniSQSClient } from "@fgiova/mini-sqs-client";
+import {
+	type Message,
+	MiniSQSClient,
+	type SQSClientLike,
+} from "@fgiova/mini-sqs-client";
 import { type HooksOptions, SQSConsumer } from "@fgiova/sqs-consumer";
-// @ts-expect-error
 import { Unpromise } from "@watchable/unpromise";
 import type { FastifyInstance } from "fastify";
 import fp from "fastify-plugin";
@@ -35,7 +38,7 @@ export type ConsumerOptions = {
 	backoff?: ((attempt: number, message: Message) => number) | number;
 	maxRetries?: ((attempt: number, message: Message) => number) | number;
 	sqs?:
-		| MiniSQSClient
+		| SQSClientLike
 		| {
 				endpoint?: string;
 				undiciOptions?: Pool.Options;
@@ -53,6 +56,12 @@ declare module "fastify" {
 	}
 }
 
+function isSQSClient(sqs: ConsumerOptions["sqs"]): sqs is SQSClientLike {
+	return (
+		typeof (sqs as SQSClientLike | undefined)?.receiveMessage === "function"
+	);
+}
+
 function createConsumer(
 	fastify: FastifyInstance,
 	queueArn: string,
@@ -68,7 +77,7 @@ function createConsumer(
 	parallelExecution?: boolean,
 	hooks?: HooksOptions,
 	sqs?:
-		| MiniSQSClient
+		| SQSClientLike
 		| {
 				endpoint?: string;
 				undiciOptions?: Pool.Options;
@@ -86,7 +95,7 @@ function createConsumer(
 ): ConsumerEntry {
 	const meta = { pendingMessages: 0 };
 	let ownedClient: MiniSQSClient | undefined;
-	if (!(sqs instanceof MiniSQSClient)) {
+	if (!isSQSClient(sqs)) {
 		credentials = credentials ?? sqs?.credentials;
 		ownedClient = new MiniSQSClient(
 			queueArn.split(":")[3],
@@ -116,7 +125,7 @@ function createConsumer(
 			},
 			hooks,
 			clientOptions: {
-				sqsClient: ownedClient ?? (sqs as MiniSQSClient),
+				sqsClient: ownedClient ?? (sqs as SQSClientLike),
 			},
 			handler: async function handleMessageFunction(message: Message) {
 				let timeoutId: ReturnType<typeof setTimeout>;
