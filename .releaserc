@@ -1,31 +1,33 @@
 {
-	"branches": [
-		"master",
-		"main"
-	],
-	"tagFormat": "${version}",
-	"plugins": [
-		[
-			"@semantic-release/commit-analyzer",
-			{
-				"preset": "conventionalcommits",
-				"releaseRules": [
-					{
-						"type": "*!",
-						"release": "major"
-					}
-				]
-			}
-		],
-		"@semantic-release/release-notes-generator",
-		"@semantic-release/changelog",
-	  	"@semantic-release/npm",
-	  	[
-			"@semantic-release/git",
-			{
-		  		"assets": ["package.json", "CHANGELOG.md"],
-		  		"message": "chore(release): ${nextRelease.version} [skip ci]\n\n${nextRelease.notes}"
-			}
-	  	]
-	]
+  "branches": [
+    "master",
+    "main"
+  ],
+  "repositoryUrl": "git@github.com:fgiova/fastify-sqs-consumer.git",
+  "tagFormat": "${version}",
+  "plugins": [
+    [
+      "@semantic-release/commit-analyzer",
+      {
+        "preset": "conventionalcommits",
+        "releaseRules": [
+          {
+            "type": "*!",
+            "release": "major"
+          }
+        ]
+      }
+    ],
+    "@semantic-release/release-notes-generator",
+    "@semantic-release/changelog",
+    "@semantic-release/npm",
+    [
+      "@semantic-release/git",
+      {
+        "assets": ["package.json", "CHANGELOG.md"],
+        "message": "chore(release): ${nextRelease.version} [skip ci]\n\n${nextRelease.notes}"
+      }
+    ],
+    "@semantic-release/github"
+  ]
 }

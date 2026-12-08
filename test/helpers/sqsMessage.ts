@@ -1,6 +1,7 @@
 import {
 	GetQueueAttributesCommand,
 	PurgeQueueCommand,
+	type QueueAttributeName,
 	SendMessageCommand,
 	SQSClient,
 } from "@aws-sdk/client-sqs";
@@ -19,7 +20,10 @@ const sendSQS = (queueUrl: string, body: unknown, _client?: SQSClient) => {
 	return sqs.send(new SendMessageCommand(params));
 };
 
-const getSqsAttributes = (queueUrl: string, attributeNames: string[]) => {
+const getSqsAttributes = (
+	queueUrl: string,
+	attributeNames: QueueAttributeName[],
+) => {
 	const params = {
 		AttributeNames: attributeNames,
 		QueueUrl: queueUrl,
