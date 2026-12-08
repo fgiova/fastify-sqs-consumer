@@ -1,3 +1,10 @@
+# [3.6.0](https://github.com/fgiova/fastify-sqs-consumer/compare/3.5.0...3.6.0) (2026-12-08)
+
+
+### Features
+
+* accept any SQSClientLike and migrate to TypeScript 7 ([82da77b](https://github.com/fgiova/fastify-sqs-consumer/commit/82da77b7792e54ccd4ac8da2fbbb9b0e82c5da45))
+
 # [3.5.0](https://github.com/fgiova/fastify-sqs-consumer/compare/3.4.0...3.5.0) (2026-11-06)
 
 
